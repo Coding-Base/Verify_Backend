@@ -1,0 +1,10 @@
+Django>=4.2
+djangorestframework
+djangorestframework-simplejwt
+python-dotenv
+psycopg2-binary
+cloudinary
+django-cloudinary-storage
+pillow
+django-environ
+django-cors-headers
