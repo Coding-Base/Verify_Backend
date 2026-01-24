@@ -1,6 +1,6 @@
 # core/serializers.py
 from rest_framework import serializers
-from .models import User, TechnicianProfile, Product, Rating, Report
+from .models import User, TechnicianProfile, Product, Rating, Report, Project, ProjectImage
 
 class RatingSerializer(serializers.ModelSerializer):
     class Meta:
@@ -20,13 +20,34 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ('id', 'email', 'is_technician')
 
 
+class ProjectImageSerializer(serializers.ModelSerializer):
+    image = serializers.ImageField(use_url=True)
+    class Meta:
+        model = ProjectImage
+        fields = ('id', 'image', 'caption', 'created_at')
+
+
+class ProjectSerializer(serializers.ModelSerializer):
+    images = ProjectImageSerializer(many=True, read_only=True)
+    owner = serializers.PrimaryKeyRelatedField(read_only=True)
+    public_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = Project
+        fields = ('id', 'owner', 'title', 'description', 'exact_location',
+                  'client_name', 'client_contact', 'images', 'public_id', 'created_at')
+        read_only_fields = ('owner', 'public_id', 'created_at')
+
+
 class TechnicianProfileSerializer(serializers.ModelSerializer):
     user = serializers.PrimaryKeyRelatedField(read_only=True)
-    # expose cached stats in a consistent API field name
     average_rating = serializers.SerializerMethodField(read_only=True)
     rating_count = serializers.SerializerMethodField(read_only=True)
     profile_image = serializers.ImageField(use_url=True, allow_null=True, required=False)
     nin_image = serializers.ImageField(use_url=True, allow_null=True, required=False)
+
+    is_verified = serializers.BooleanField(read_only=True)
+    nin_verified_at = serializers.DateTimeField(read_only=True, allow_null=True)
 
     class Meta:
         model = TechnicianProfile
@@ -34,9 +55,9 @@ class TechnicianProfileSerializer(serializers.ModelSerializer):
             'id', 'user', 'full_name', 'date_of_birth', 'exact_location',
             'phone_number', 'nin', 'profile_image', 'nin_image',
             'service', 'experience_years', 'bio', 'public_id', 'created_at',
-            'average_rating', 'rating_count'
+            'average_rating', 'rating_count', 'is_verified', 'nin_verified_at'
         ]
-        read_only_fields = ['public_id', 'created_at', 'average_rating', 'rating_count']
+        read_only_fields = ['public_id', 'created_at', 'average_rating', 'rating_count', 'is_verified', 'nin_verified_at']
 
     def get_average_rating(self, obj):
         val = obj.avg_rating

@@ -7,20 +7,25 @@ from django.shortcuts import get_object_or_404
 from django.apps import apps
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError
+from rest_framework import permissions, generics
+from .models import Project
+from .serializers import ProjectSerializer
 
-from rest_framework import generics, permissions, filters, status
+from rest_framework import generics, permissions, filters, status, serializers
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.generics import GenericAPIView
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from django.utils import timezone
 
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import TechnicianProfile, Product, Rating, Report
+from .models import TechnicianProfile, Product, Rating, Report, Project, ProjectImage
 from .serializers import (
     TechnicianProfileSerializer, ProductSerializer,
-    RatingSerializer, ReportSerializer, UserSerializer
+    RatingSerializer, ReportSerializer, UserSerializer,
+    ProjectSerializer
 )
 
 User = get_user_model()
@@ -48,54 +53,38 @@ def _make_unique_username(base: str) -> str:
 
 
 def _model_field_names(model):
-    """Return list of concrete field names for a model (exclude relations)."""
     return [f.name for f in model._meta.fields]
 
 
 def _create_user_flexible(requested_username, email, password, extra_fields=None):
-    """
-    Create a user in a flexible way that works with many custom user models.
-    1) Attempt to call the manager's create_user(**kwargs).
-    2) If that fails due to signature mismatch, build the model instance directly,
-       call set_password() and save().
-    """
     extra_fields = extra_fields or {}
     field_names = _model_field_names(User)
 
-    # Build kwargs only for fields that exist on the model
     kwargs = {}
     if USERNAME_FIELD in field_names:
         kwargs[USERNAME_FIELD] = requested_username
-    # include email if model has it
     if 'email' in field_names:
         kwargs['email'] = email
-    # include any other extra fields present on model
     for k, v in extra_fields.items():
         if k in field_names:
             kwargs[k] = v
 
-    # Try manager create_user first (preferred)
     try:
         user = User.objects.create_user(**{**kwargs, 'password': password})
         return user
     except TypeError:
-        # Manager signature doesn't match. Fall back to direct creation.
         pass
     except Exception:
-        # bubble up unique/other exceptions
         raise
 
-    # Direct model instance creation
     try:
         user = User(**kwargs)
         user.set_password(password)
         user.save()
         return user
     except IntegrityError:
-        # re-raise for caller to handle duplicates
         raise
     except TypeError as e:
-        # last resort: try creating with email only
         try:
             alt_kwargs = {}
             if 'email' in field_names:
@@ -136,7 +125,7 @@ class TechnicianDetailView(generics.RetrieveAPIView):
 
 
 # -------------------------
-# Public rating endpoint (public profile + create)
+# Public rate endpoint
 # -------------------------
 class PublicRateView(generics.GenericAPIView):
     serializer_class = RatingSerializer
@@ -155,7 +144,6 @@ class PublicRateView(generics.GenericAPIView):
         ser.is_valid(raise_exception=True)
         rating = ser.save()
 
-        # After save signals should update cached stats; refresh and return updated tech info
         try:
             tech.refresh_from_db()
             tech_data = TechnicianProfileSerializer(tech, context={'request': request}).data
@@ -184,7 +172,6 @@ class ProductListCreateView(generics.ListCreateAPIView):
             serializer.save()
 
 
-# ProductMine - list products owned by the authenticated technician
 class ProductMineListView(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = ProductSerializer
@@ -202,10 +189,6 @@ class ProductMineListView(generics.ListAPIView):
 # Ratings (list + create)
 # -------------------------
 class RatingListCreateView(generics.ListCreateAPIView):
-    """
-    GET  /api/ratings/?technician=<id>   -> list (paginated) ratings, optionally filtered by technician id
-    POST /api/ratings/                   -> create rating (allows anonymous/public POST)
-    """
     serializer_class = RatingSerializer
     permission_classes = [permissions.AllowAny]
     pagination_class = StandardResultsSetPagination
@@ -214,16 +197,13 @@ class RatingListCreateView(generics.ListCreateAPIView):
         qs = Rating.objects.all().order_by('-created_at')
         tech = self.request.query_params.get('technician') or self.request.query_params.get('technician_id')
         if tech:
-            # try integer id first
             try:
                 int_id = int(tech)
                 qs = qs.filter(technician__id=int_id)
             except Exception:
-                # fallback: maybe public_id or raw value
                 if hasattr(Rating._meta.get_field('technician').related_model, 'public_id'):
                     qs = qs.filter(technician__public_id=tech)
                 else:
-                    # best effort: filter by technician field equality
                     qs = qs.filter(technician=tech)
         return qs
 
@@ -232,7 +212,6 @@ class RatingListCreateView(generics.ListCreateAPIView):
         serializer.is_valid(raise_exception=True)
         rating = serializer.save()
 
-        # Refresh technician and include updated stats
         try:
             tech = rating.technician
             tech.refresh_from_db()
@@ -246,7 +225,6 @@ class RatingListCreateView(generics.ListCreateAPIView):
         }, status=status.HTTP_201_CREATED)
 
 
-# Ratings for current technician (authenticated)
 class TechnicianRatingsList(generics.ListAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = RatingSerializer
@@ -281,18 +259,7 @@ class ReportCreateView(generics.CreateAPIView):
 # -------------------------
 # Registration endpoints
 # -------------------------
-# RegisterTechnicianView (creates user, deactivates, creates profile, emails management)
 class RegisterTechnicianView(APIView):
-    """
-    Register a technician account.
-
-    - Creates a user in a flexible way (uses _create_user_flexible helper).
-    - Marks the user as a technician and sets is_active=False (admin approval required).
-    - Creates a TechnicianProfile attached to the user.
-    - Saves uploaded profile/nin images if provided.
-    - Sends a notification email to MANAGEMENT_EMAIL for manual verification.
-    - Does NOT return JWT tokens (technicians must be activated by admin first).
-    """
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
@@ -303,23 +270,19 @@ class RegisterTechnicianView(APIView):
         if not email or not password:
             return Response({"detail": "email and password are required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # create a username-like value for USERNAME_FIELD if needed
         requested_username = data.get(USERNAME_FIELD)
         if not requested_username:
             local = (email.split('@')[0] if '@' in email else email)
             requested_username = _make_unique_username(local)
 
-        # prevent duplicate by email if your model uses email as unique
         if 'email' in _model_field_names(User) and User.objects.filter(email=email).exists():
             return Response({"detail": "Email exists"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # build extra user fields from allowed keys
         extra_user_fields = {}
         for k in ('first_name', 'last_name', 'is_technician', 'phone_number'):
             if k in _model_field_names(User) and data.get(k) is not None:
                 extra_user_fields[k] = data.get(k)
 
-        # create user (flexible helper handles many custom user models)
         try:
             user = _create_user_flexible(requested_username, email, password, extra_user_fields)
         except IntegrityError:
@@ -327,21 +290,18 @@ class RegisterTechnicianView(APIView):
         except Exception as e:
             return Response({"detail": f"User creation failed: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        # mark as technician flag where applicable and deactivate until admin approval
+        # mark as technician and allow login immediately (unverified)
         try:
             if hasattr(user, 'is_technician'):
                 user.is_technician = True
-            # Deactivate account pending manual approval
-            user.is_active = False
+            user.is_active = True  # Allow login immediately; profile will be unverified until NIN verification
             user.save()
         except Exception:
-            # best-effort: try to save again or continue
             try:
                 user.save()
             except Exception:
                 pass
 
-        # Create technician profile (only include fields that exist on the model)
         tech_fields = {
             'user': user,
             'full_name': data.get('full_name', ''),
@@ -351,39 +311,32 @@ class RegisterTechnicianView(APIView):
             'nin': data.get('nin', '')
         }
 
-        # Add optional phone_number if the TechnicianProfile model has that field
         if 'phone_number' in _model_field_names(TechnicianProfile):
             tech_fields['phone_number'] = data.get('phone_number', '')
 
-        # Add date_of_birth if present and the model supports it
         if 'date_of_birth' in _model_field_names(TechnicianProfile) and data.get('date_of_birth'):
             tech_fields['date_of_birth'] = data.get('date_of_birth')
 
         try:
             tech_profile = TechnicianProfile.objects.create(**tech_fields)
         except Exception as e:
-            # If profile creation fails, attempt to delete the user to avoid orphan accounts (best-effort)
             try:
                 user.delete()
             except Exception:
                 pass
             return Response({"detail": f"Failed to create technician profile: {str(e)}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-        # Save uploaded files if provided
         try:
             if 'profile_image' in request.FILES and hasattr(tech_profile, 'profile_image'):
                 tech_profile.profile_image = request.FILES['profile_image']
             if 'nin_image' in request.FILES and hasattr(tech_profile, 'nin_image'):
                 tech_profile.nin_image = request.FILES['nin_image']
-            # store raw verification payload if provided and the model supports such a field
             if data.get('nin_verification_data') and 'nin_verification_data' in _model_field_names(TechnicianProfile):
                 tech_profile.nin_verification_data = data.get('nin_verification_data')
             tech_profile.save()
         except Exception:
-            # ignore file save errors for now (log in real app)
             pass
 
-        # Send email to admin/management for manual verification (best-effort)
         try:
             admin_email = getattr(settings, 'MANAGEMENT_EMAIL', None) or getattr(settings, 'DEFAULT_FROM_EMAIL', None)
             subject = f"New Technician Application: {tech_profile.full_name or requested_username}"
@@ -396,21 +349,18 @@ class RegisterTechnicianView(APIView):
             ]
             if 'phone_number' in _model_field_names(TechnicianProfile):
                 body_lines.append(f"Phone number: {getattr(tech_profile, 'phone_number', '')}")
-            # include email
             body_lines.append(f"Email: {user.email}")
             body_lines.append("")
-            body_lines.append("Please review and activate this account from the admin panel.")
+            body_lines.append("Please review and (optionally) verify this account from the admin panel.")
             body = "\n".join(body_lines)
 
             if admin_email:
                 send_mail(subject, body, settings.DEFAULT_FROM_EMAIL, [admin_email], fail_silently=True)
         except Exception:
-            # swallow mail errors in registration flow; admin will still be able to see pending users in admin UI
             pass
 
-        # Return a neutral response: technician is pending verification and should not receive tokens yet
         return Response({
-            "detail": "Technician account created and pending manual verification.",
+            "detail": "Technician account created (unverified).",
             "pending_verification": True,
             "user_id": user.id,
             "technician_profile_id": tech_profile.id
@@ -467,7 +417,7 @@ class RegisterClientView(APIView):
 # /auth/me/ endpoint
 # -------------------------
 class MeView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         user = request.user
@@ -492,6 +442,8 @@ class MeView(APIView):
                     "profile_image": request.build_absolute_uri(tech.profile_image.url) if getattr(tech, 'profile_image', None) else None,
                     "average_rating": getattr(tech, 'avg_rating', None),
                     "rating_count": getattr(tech, 'rating_count', 0),
+                    "is_verified": getattr(tech, 'is_verified', False),
+                    "nin_verified_at": getattr(tech, 'nin_verified_at', None),
                 }
         except Exception:
             pass
@@ -526,10 +478,6 @@ class TechnicianMeView(APIView):
 # Bookings - defensive endpoint for technician's bookings
 # -------------------------
 class BookingsMineListView(GenericAPIView):
-    """
-    Defensive endpoint to return bookings related to the authenticated technician.
-    If a Booking model does not exist, returns an empty paginated response.
-    """
     permission_classes = [IsAuthenticated]
     pagination_class = StandardResultsSetPagination
 
@@ -595,3 +543,81 @@ class BookingsMineListView(GenericAPIView):
                 'scheduled_for': getattr(obj, 'scheduled_for', None) or getattr(obj, 'date', None),
             })
         return Response(results, status=status.HTTP_200_OK)
+
+
+# -------------------------
+# NIN verification endpoint (technician self-verify)
+# -------------------------
+class TechnicianVerifyNINView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        tech = getattr(request.user, 'tech_profile', None)
+        if not tech:
+            return Response({"detail": "Technician profile not found."}, status=404)
+
+        nin = request.data.get('nin') or ''
+        if not nin:
+            return Response({"detail": "NIN is required."}, status=400)
+
+        try:
+            tech.nin = nin
+            if 'nin_image' in request.FILES and hasattr(tech, 'nin_image'):
+                tech.nin_image = request.FILES['nin_image']
+
+            # Placeholder verification logic — mark verified.
+            tech.is_verified = True
+            tech.nin_verified_at = timezone.now()
+            tech.verified_by = request.user  # record who triggered verification
+            tech.save()
+        except Exception as e:
+            return Response({"detail": f"Failed to save verification: {str(e)}"}, status=500)
+
+        serializer = TechnicianProfileSerializer(tech, context={'request': request})
+        return Response({"detail": "NIN verified", "tech_profile": serializer.data}, status=200)
+
+
+
+class ProjectListCreateView(generics.ListCreateAPIView):
+    serializer_class = ProjectSerializer
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    pagination_class = StandardResultsSetPagination
+
+    def get_queryset(self):
+        return Project.objects.select_related('owner').prefetch_related('images').order_by('-created_at')
+
+    def perform_create(self, serializer):
+        tech_profile = getattr(self.request.user, 'tech_profile', None)
+        if not tech_profile:
+            raise serializers.ValidationError("Technician profile required to create a project.")
+        
+        # Save the project first
+        project = serializer.save(owner=tech_profile)
+        
+        # Handle multiple images - this is the crucial part!
+        files = self.request.FILES.getlist('images')
+        print(f"Received {len(files)} image files for project creation")  # Debug log
+        
+        for f in files:
+            ProjectImage.objects.create(project=project, image=f)
+        
+        print(f"Created {len(files)} ProjectImage objects")  # Debug log
+
+
+class ProjectMineListView(generics.ListAPIView):
+    permission_classes = [IsAuthenticated]
+    serializer_class = ProjectSerializer
+    pagination_class = StandardResultsSetPagination
+
+    def get_queryset(self):
+        tech = getattr(self.request.user, 'tech_profile', None)
+        if not tech:
+            return Project.objects.none()
+        return Project.objects.filter(owner=tech).prefetch_related('images').order_by('-created_at')
+
+
+class ProjectPublicDetailView(generics.RetrieveAPIView):
+    permission_classes = [AllowAny]
+    serializer_class = ProjectSerializer
+    lookup_field = 'public_id'
+    queryset = Project.objects.all().prefetch_related('images')
